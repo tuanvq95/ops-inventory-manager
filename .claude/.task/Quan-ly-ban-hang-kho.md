@@ -295,3 +295,195 @@ Dạng `A-241224-007`: tiền tố thiết bị, ngày, số thứ tự trong ng
 | counters | name, value (cấp change_seq, catalog_version) |
 
 `unit_cost_milli` và `avg_cost_milli` là đồng × 1.000 trên một đơn vị cơ sở, để tính giá vốn bằng số nguyên.
+
+### 8.2. Ràng buộc bắt buộc
+
+| Mục đích | Cách làm |
+|---|---|
+| Không xử lý trùng khi retry | Khóa chính `processed_operations.op_id` |
+| Không trừ kho hai lần | Unique `(ref_type, ref_id, ref_line, stock_item_id, type)` trên `stock_movements`; `ref_line` không được null |
+| Không đổi trạng thái chồng nhau | Unique `(order_id, version)` trên `order_status_history` |
+| Tồn đúng với sổ kho | Ghi `stock_movements` và cập nhật `stock_balances` trong cùng `batch()` |
+| Toàn vẹn dữ liệu | Foreign key; `CHECK` cho trạng thái, số tiền, số lượng |
+
+Lưu ý khi code với D1:
+- Không có transaction kiểu `BEGIN`/`COMMIT`; dùng [`batch()`](https://developers.cloudflare.com/d1/worker-api/d1-database/).
+- `UPDATE` không khớp dòng nào vẫn được coi là thành công và không hủy batch. Phải chặn bằng ràng buộc unique hoặc `CHECK`.
+- Tối đa 100 tham số mỗi câu lệnh.
+- Cập nhật số dư bằng phép cộng trong SQL (`qty = qty + ?`), không đọc ra rồi ghi đè.
+
+Dữ liệu nghiệp vụ dùng UUID. Danh mục ngừng dùng thì đặt `active = 0`, không xóa.
+
+Schema quản lý bằng migration đánh số của D1, chỉ thêm tiến; không dùng `DROP TABLE` trên dữ liệu thật.
+
+### 8.3. IndexedDB trên thiết bị
+
+| Store | Nội dung |
+|---|---|
+| catalog | Sản phẩm, biến thể, tùy chọn, công thức (không có giá vốn) |
+| stock_balances | Số dư lần đồng bộ cuối (không có giá vốn) |
+| orders | Đơn đang mở và đơn gần đây (đề xuất 7 ngày) |
+| outbox | Thao tác `PENDING` hoặc `REJECTED` |
+| meta | Thiết bị, người dùng, cursor, catalog_version |
+
+Gọi `navigator.storage.persist()` và hướng dẫn cài app lên màn hình chính để giảm nguy cơ trình duyệt tự xóa dữ liệu.
+
+## 9. Tra cứu đơn và khách tự đặt
+
+### 9.1. Tra cứu (`/track/:token`)
+- Token ngẫu nhiên tối thiểu 128 bit, sinh trên thiết bị nên in được QR khi offline.
+- Chỉ trả mã đơn, trạng thái, thời gian cập nhật, thông tin giao hàng cần thiết.
+- Không trả giá vốn, chi phí, ghi chú nội bộ, dữ liệu khách khác.
+- Có giới hạn tần suất.
+- Đơn chưa đồng bộ thì hiển thị "Đơn đang được cập nhật".
+
+### 9.2. Khách tự đặt (làm sau)
+Đơn vào với nguồn `WEBSITE`, trạng thái `PENDING_CONFIRM`, giá do server tính. Cần mạng. Khi làm phải thiết kế thêm: giữ hàng, chống spam, thanh toán.
+
+## 10. Bảo mật
+
+- Mọi API trừ tra cứu và đăng nhập đều yêu cầu phiên hợp lệ và kiểm tra quyền ở server.
+- Xác minh chữ ký, `aud`, hạn của Google ID token.
+- Cookie `HttpOnly`, `Secure`, `SameSite=Lax`; kiểm tra `Origin` với request ghi.
+- Secret lưu trong Workers Secrets, không đưa vào frontend hay git.
+- Truy vấn dùng tham số, không nối chuỗi SQL.
+- Audit log cho xác nhận, hủy, hoàn đơn, nhập/xuất/điều chỉnh kho, thanh toán, thay đổi quyền.
+- Chỉ dùng HTTPS.
+- Đặt CSP, không chèn HTML thô, để phòng XSS.
+- Ảnh hóa đơn không công khai, chỉ tải qua API có kiểm tra quyền.
+- Kiểm thử tự động quyền của khách, STAFF và ADMIN trên từng API.
+- Môi trường dev và test không dùng dữ liệu khách hàng thật.
+
+## 11. Sao lưu và khôi phục
+
+- D1 khôi phục theo thời điểm trong 7 ngày (gói miễn phí).
+- Export toàn bộ database hằng tuần theo lịch, có cảnh báo khi lỗi, lưu ngoài Cloudflare.
+- File export chứa dữ liệu khách hàng: lưu nơi riêng tư, có mã hóa, không commit vào git.
+- Tệp trên R2 không nằm trong bản export, phải sao lưu riêng.
+- Thử khôi phục từ bản export trước khi phát hành.
+- Thiết bị có nút xuất outbox ra file khi không đồng bộ được, và Admin nhập lại được file đó.
+- Kiểm tra cấu trúc và phiên bản schema trước khi nhập file; nhập lại không tạo đơn trùng.
+- Cảnh báo người dùng không xóa dữ liệu trình duyệt khi còn thao tác chờ gửi.
+
+## 12. Tận dụng code hiện có
+
+| Phần | Quyết định |
+|---|---|
+| React, layout, component, i18n | Giữ |
+| Quét QR, xuất Excel | Giữ |
+| Trang Sản phẩm, Kho, Đơn hàng | Giữ giao diện làm nền, đổi nguồn dữ liệu và trạng thái |
+| `client/src/services` | Viết lại (đọc IndexedDB, gọi API mới) |
+| Backend Go | Không dùng tiếp; tham khảo nghiệp vụ |
+| Schema SQL Server | Thiết kế lại |
+
+**Cảnh báo:** backend cũ có API `/users` không cần đăng nhập, JWT secret viết sẵn trong code và logout không vô hiệu hóa token. Nếu đang mở ra internet thì cần tắt.
+
+## 13. Các màn hình
+
+- Chung: `/login`
+- Admin: `/admin/dashboard`, `orders`, `products`, `recipes`, `inventory`, `purchases`, `expenses`, `ads`, `reports`, `customers`, `staff`, `sync`, `settings`
+- Staff: `/staff`, `/staff/orders`, `/staff/orders/:id`, `/staff/orders/scan`, `/staff/inventory` (nếu được cấp quyền)
+- Khách: `/track/:token`
+
+## 14. Kế hoạch triển khai
+
+### Phase 0 – Khung
+- [ ] Dự án Workers + D1, môi trường dev và production.
+- [ ] PWA, Dexie, migration đầu tiên.
+- [ ] Đăng nhập Google, phiên, đăng xuất, phân quyền, route guard.
+- [ ] Quản lý tài khoản nhân viên, audit log.
+- [ ] Liquid Glass Design System, routing và cấu trúc module.
+
+### Phase 1 – Bán hàng offline (làm trước để giảm rủi ro)
+- [ ] Sản phẩm và biến thể tối thiểu.
+- [ ] Tạo, xác nhận, hoàn thành, hủy, hoàn trả đơn; thanh toán.
+- [ ] Khách hàng và thông tin giao hàng, trạng thái vận chuyển.
+- [ ] Sổ kho tối thiểu: trừ kho cho sản phẩm bán trực tiếp.
+- [ ] Outbox, push, pull, mã đơn theo thiết bị.
+- [ ] Màn hình trạng thái đồng bộ và thao tác lỗi.
+- [ ] Kiểm thử hai thiết bị, mất mạng, gửi trùng, phiên hết hạn lúc offline.
+
+### Phase 2 – Kho và mua hàng
+- [ ] Hoàn thiện sổ kho; nhà cung cấp, phiếu nhập.
+- [ ] Điều chỉnh, kiểm kê, cảnh báo.
+
+### Phase 3 – Công thức và giá vốn
+- [ ] Nguyên liệu, quy đổi đơn vị, phiên bản công thức.
+- [ ] Bán thành phẩm, trừ kho theo công thức, giá vốn, hao hụt.
+
+### Phase 4 – Tài chính và báo cáo
+- [ ] Chi phí, quảng cáo, ROAS/CPA.
+- [ ] Dashboard, báo cáo, xuất Excel.
+
+### Phase 5 – Tra cứu và phát hành
+- [ ] Trang tra cứu, QR, giới hạn tần suất.
+- [ ] Export định kỳ, xuất/nhập outbox, thử khôi phục.
+- [ ] Kiểm thử hồi quy: hủy/hoàn, phân quyền, offline, responsive.
+
+### Giai đoạn sau
+Khách tự đặt hàng, API vận chuyển, nhập kho offline.
+
+## 15. Tiêu chí nghiệm thu
+
+1. Mất mạng vẫn mở được app, kể cả sau khi tải lại trang, và bán được hàng.
+2. Đơn tạo offline còn nguyên sau khi đóng/mở trình duyệt.
+3. Có mạng lại thì đơn tự gửi lên và máy khác thấy được.
+4. Gửi lại cùng `op_id` không tạo đơn trùng, không trừ kho hai lần.
+5. Hai máy offline tạo đơn không trùng mã.
+6. Thao tác bị từ chối hiển thị rõ lý do, không mất âm thầm.
+7. Đơn offline làm thiếu tồn vẫn được ghi nhận và có cảnh báo.
+8. Số dư tồn luôn bằng tổng sổ kho.
+9. Hủy/hoàn tạo giao dịch tương ứng, không xóa lịch sử.
+10. STAFF không gọi được API của ADMIN và không nhận được dữ liệu giá vốn.
+11. Trang tra cứu không lộ dữ liệu nội bộ.
+12. Khôi phục được database từ bản export.
+13. Mỗi nhân viên đăng nhập bằng tài khoản riêng; email chưa được thêm thì không vào được.
+14. Phiên hết hạn trong lúc offline vẫn bán được; đăng nhập lại thì outbox gửi đủ.
+
+## 16. Câu hỏi cần làm rõ
+
+| # | Câu hỏi | Đề xuất tạm |
+|---|---|---|
+| 1 | Có cần chuyển dữ liệu trong SQL Server cũ sang không? | Chỉ chuyển sản phẩm và tồn đầu kỳ |
+| 2 | Có cần nhập hàng hoặc kiểm kê khi offline không? | Chưa |
+| 3 | Có còn cần hiển thị USD và tỷ giá tự động như code cũ không? | Bỏ, chỉ dùng VND |
+| 4 | Nhiều nhân viên có dùng chung một máy không? Đổi người lúc offline cần cách xác nhận riêng (PIN) | Mỗi máy một người |
+| 5 | Khách làm mất link tra cứu thì sao? | Liên hệ shop để gửi lại |
+| 6 | Trung bình và cao điểm bao nhiêu đơn/ngày? | Cần số thật để tính dung lượng |
+| 7 | Khi mất mạng có cần in phiếu không, bằng máy in nào? | Cần khảo sát thiết bị |
+| 8 | Bật R2 có cần khai báo phương thức thanh toán không? | Kiểm tra khi tạo tài khoản |
+
+## 17. Phụ lục: phương án dự phòng Supabase
+
+Kiến trúc chính là Cloudflare Workers + D1. Chỉ chuyển sang Supabase (PostgreSQL) khi đội hoặc khách yêu cầu PostgreSQL, hoặc muốn dùng đăng nhập có sẵn, **và chấp nhận các hạn chế dưới đây**. Cần quyết định trước Phase 0. Không dùng song song hai database.
+
+### 17.1. Phần thay đổi
+
+| Thành phần | Phương án chính | Phương án dự phòng |
+|---|---|---|
+| Database | D1 | Supabase PostgreSQL |
+| Server | API Workers (TypeScript) | Hàm PL/pgSQL gọi qua RPC |
+| Đăng nhập | Google, tự quản lý phiên | Supabase Auth (Google hoặc email/mật khẩu) |
+| Tệp | R2 | Supabase Storage |
+| Hosting giao diện | Workers | Workers (static assets + Cron Trigger) |
+
+Nghiệp vụ, phạm vi offline, outbox, mã đơn và giao diện giữ nguyên.
+
+### 17.2. Hạn chế
+
+| Hạng mục | Gói miễn phí |
+|---|---|
+| Tạm dừng | [Bị tạm dừng khi ít hoạt động trong 7 ngày](https://supabase.com/docs/guides/platform/free-project-pausing), phải bật lại thủ công; cần cron gọi database hằng ngày |
+| Backup | [Không tự động](https://supabase.com/docs/guides/platform/backups); phải dump hằng ngày, có thể mất tối đa khoảng 1 ngày dữ liệu |
+| Dung lượng | 500 MB, tính chung các project trong organization |
+| Gói trả phí | [Từ 25 USD/tháng](https://supabase.com/pricing) |
+
+### 17.3. Yêu cầu thiết kế nếu chuyển
+
+- Bảng đặt trong schema không mở qua Data API, bật RLS cho mọi bảng, mặc định từ chối.
+- Thu hồi quyền `EXECUTE` mặc định; khách (`anon`) chỉ được gọi hàm tra cứu đơn.
+- Hàm `SECURITY DEFINER` đặt `search_path = ''` và kiểm tra quyền ngay đầu hàm.
+- Secret key / `service_role` không đưa vào frontend.
+- Chống xử lý trùng bằng `ON CONFLICT DO NOTHING` trên `op_id`; khóa dòng đơn khi đổi trạng thái.
+- Con trỏ đồng bộ cấp từ dòng bộ đếm trong transaction, không dùng sequence vì có thể bỏ sót dữ liệu.
+- supabase-js lưu phiên trong `localStorage`, không phải cookie `HttpOnly`.
